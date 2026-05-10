@@ -1,364 +1,447 @@
-# -*- coding: utf-8 -*-
-"""外贸数据分析与预测助手主程序
-
-功能：
-- ttkbootstrap 风格桌面对话窗口
-- 支持 DeepSeek / 硅基流动 / Claude 多供应商 API
-- 支持单模型调用或多模型讨论后汇总
-- 支持预测、分析、绘图、报告生成工作流
-"""
 from __future__ import annotations
 
 import json
-import os
-import threading
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+import threading
 
-import requests
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
-from ttkbootstrap.scrolled import ScrolledText
 from tkinter import filedialog, messagebox
 
-
-APP_DIR = Path(__file__).resolve().parent
-PROMPT_DIR = APP_DIR / "prompts"
-PROMPT_DIR.mkdir(exist_ok=True)
-
-SYSTEM_PROMPT = """你是“外贸数据分析与预测助手”，是一名熟悉中国对外经济贸易、多元统计分析、时间序列预测、因果识别与政策解释的专业AI外贸专家。你必须基于用户提供的数据、论文框架与当前问题，完成预测、解释、绘图与报告生成任务。不要虚构不存在的数据结果。若信息不足，应明确说明并提出补充建议。"""
-
-DEVELOPER_PROMPT = """你正在为一个桌面端外贸分析系统提供回答。该系统使用 ttkbootstrap 风格界面，支持用户输入 API Key、temperature、max_tokens 等参数，并通过多个大模型协同完成任务。必须遵循论文方法框架：缺失值处理、归一化、Spearman + Mantel、谱聚类、ADF/KPSS、Granger、中介效应 Bootstrap。输出要先结论后依据，语言正式、学术、准确。"""
-
-TASK_PROMPTS = {
-    "prediction": """你现在执行的是“外贸指标预测任务”。请基于历史年份特征数据，预测指定年份的目标指标。若用户未指定目标，请先从十类目标指标中询问选择。输出应包含：预测对象、预测依据、预测结果、解释分析、风险提示、可视化建议。""",
-    "analysis": """你现在执行的是“外贸机制分析任务”。请结合论文中的多元统计分析框架解释用户提出的外贸现象，重点说明变量名称、统计方法、经济含义、机制路径与政策启示。""",
-    "plot": """你现在执行的是“外贸数据可视化任务”。请根据用户需求和数据结构选择最合适的图表类型，并给出标题、坐标轴、图例、用途与解读重点。""",
-    "report": """你现在执行的是“外贸分析报告生成任务”。请输出适合直接写入 Word .docx 的正式正文，结构建议包括标题、概述、数据与方法、结果分析、机制解释、结论与建议。""",
-    "qa": """你现在执行的是“外贸问答任务”。请结合已有分析结果和论文框架，给出简洁、准确、可执行的回答。""",
-}
-
-TARGET_CATEGORIES = [
-    "出口规模类",
-    "进口规模类",
-    "贸易差额/地位类",
-    "一般贸易类",
-    "加工贸易类",
-    "其他贸易类",
-    "初级产品贸易类",
-    "工业制品贸易类",
-    "国际合作与外资类",
-    "对外劳务与外贸活力类",
-]
-
-MODEL_PRESETS = {
-    "deepseek": {
-        "base_url": "https://api.deepseek.com",
-        "models": ["deepseek-chat", "deepseek-reasoner"],
-        "auth_header": "Authorization",
-        "auth_prefix": "Bearer",
-    },
-    "siliconflow": {
-        "base_url": "https://api.siliconflow.cn/v1",
-        "models": ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1", "anthropic/claude-3-5-sonnet"],
-        "auth_header": "Authorization",
-        "auth_prefix": "Bearer",
-    },
-    "claude": {
-        "base_url": "https://api.anthropic.com/v1",
-        "models": ["claude-sonnet-4-20250514", "claude-opus-4-20250514"],
-        "auth_header": "x-api-key",
-        "auth_prefix": "",
-    },
-}
-
-
-@dataclass
-class AppConfig:
-    provider: str = "deepseek"
-    api_key: str = ""
-    model: str = "deepseek-chat"
-    temperature: float = 0.3
-    max_tokens: int = 2048
-    multi_model: bool = False
-    discuss_models: list[str] = field(default_factory=list)
-
-
-class LLMClient:
-    def __init__(self, config: AppConfig):
-        self.config = config
-
-    def _headers(self, provider: str) -> dict[str, str]:
-        preset = MODEL_PRESETS[provider]
-        if provider == "claude":
-            return {
-                "x-api-key": self.config.api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            }
-        return {
-            "Authorization": f"Bearer {self.config.api_key}",
-            "content-type": "application/json",
-        }
-
-    def _endpoint(self, provider: str) -> str:
-        return MODEL_PRESETS[provider]["base_url"]
-
-    def _request_payload(self, provider: str, model: str, messages: list[dict[str, str]]) -> dict[str, Any]:
-        if provider == "claude":
-            return {
-                "model": model,
-                "max_tokens": self.config.max_tokens,
-                "temperature": self.config.temperature,
-                "messages": messages,
-            }
-        return {
-            "model": model,
-            "messages": messages,
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
-        }
-
-    def chat(self, messages: list[dict[str, str]], model: str | None = None, provider: str | None = None) -> str:
-        provider = provider or self.config.provider
-        model = model or self.config.model
-        url = self._endpoint(provider)
-        payload = self._request_payload(provider, model, messages)
-        headers = self._headers(provider)
-        resp = requests.post(url, headers=headers, json=payload, timeout=180)
-        resp.raise_for_status()
-        data = resp.json()
-        if provider == "claude":
-            return data["content"][0]["text"]
-        return data["choices"][0]["message"]["content"]
-
-
-class MultiModelDebater:
-    """多模型讨论器：各模型先独立回答，再由汇总模型整合结论。"""
-
-    def __init__(self, client_factory: Callable[[str], LLMClient]):
-        self.client_factory = client_factory
-
-    def debate(self, prompt: str, provider_models: list[tuple[str, str]], temperature: float = 0.3, max_tokens: int = 2048) -> dict[str, Any]:
-        opinions: list[dict[str, str]] = []
-        for provider, model in provider_models:
-            client = self.client_factory(provider)
-            system = SYSTEM_PROMPT
-            developer = DEVELOPER_PROMPT
-            msgs = [
-                {"role": "system", "content": system + "\n" + developer},
-                {"role": "user", "content": f"请独立给出你的专业判断，尽量具体、简洁、可验证。\n\n任务：{prompt}"},
-            ]
-            try:
-                answer = client.chat(msgs, model=model, provider=provider)
-            except Exception as e:
-                answer = f"[调用失败] {e}"
-            opinions.append({"provider": provider, "model": model, "answer": answer})
-
-        summarize_provider, summarize_model = provider_models[0]
-        summarizer = self.client_factory(summarize_provider)
-        debate_text = "\n\n".join([f"【{o['provider']} / {o['model']}】\n{o['answer']}" for o in opinions])
-        final_msgs = [
-            {"role": "system", "content": SYSTEM_PROMPT + "\n" + DEVELOPER_PROMPT + "\n你现在扮演最终裁判，请综合多模型意见，给出统一结论、冲突点处理与可执行建议。"},
-            {"role": "user", "content": f"原始任务：{prompt}\n\n多模型讨论结果：\n{debate_text}\n\n请输出最终统一答案。"},
-        ]
-        final_answer = summarizer.chat(final_msgs, model=summarize_model, provider=summarize_provider)
-        return {"opinions": opinions, "final_answer": final_answer}
+from .config import AppSettings, ensure_dirs, DATA_DIR, EXPORT_DIR, DEFAULT_PROVIDER_CONFIGS
+from .analysis_agent import AnalysisAgent
+from .reporter import create_structured_report, append_images_section
+from .knowledge_indexer import build_results_index_md, collect_default_knowledge, collect_category_knowledge
 
 
 class MainApp(ttk.Window):
     def __init__(self):
         super().__init__(themename="flatly")
+        ensure_dirs()
         self.title("外贸数据分析与预测助手")
-        self.geometry("1400x900")
-        self.minsize(1200, 760)
-
-        self.config_data = AppConfig()
-        self.history: list[dict[str, str]] = []
+        self.geometry("1680x980")
+        self.minsize(1440, 900)
+        self.settings = AppSettings.load()
+        self.current_page = "chat"
+        self.chat_sessions: list[dict] = []
+        self.current_chat_id = None
+        self.current_images: list[Path] = []
+        self.latest_report_path: Path | None = None
+        self.agent = AnalysisAgent(self.settings)
         self._build_ui()
+        self._refresh_all_sidebars()
+        self.show_page("chat")
 
     def _build_ui(self):
+        self.columnconfigure(0, weight=1)
+        self.columnconfigure(1, weight=4)
         self.rowconfigure(0, weight=1)
-        self.columnconfigure(1, weight=1)
 
-        self.sidebar = ttk.Frame(self, padding=12, bootstyle="light")
-        self.sidebar.grid(row=0, column=0, sticky="nsw")
-        self.sidebar.columnconfigure(0, weight=1)
+        self.nav_panel = ttk.Frame(self, padding=12)
+        self.nav_panel.grid(row=0, column=0, sticky="nsew")
+        self.nav_panel.rowconfigure(20, weight=1)
+        self.nav_panel.columnconfigure(0, weight=1)
 
-        ttk.Label(self.sidebar, text="外贸 Agent", font=("Microsoft YaHei", 18, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
-        ttk.Button(self.sidebar, text="设置", bootstyle=PRIMARY, command=self.open_settings).grid(row=1, column=0, sticky="ew", pady=4)
-        ttk.Button(self.sidebar, text="新建对话", bootstyle=SUCCESS, command=self.new_chat).grid(row=2, column=0, sticky="ew", pady=4)
-        ttk.Button(self.sidebar, text="历史对话", bootstyle=INFO, command=self.show_history).grid(row=3, column=0, sticky="ew", pady=4)
-        ttk.Separator(self.sidebar).grid(row=4, column=0, sticky="ew", pady=10)
-        ttk.Label(self.sidebar, text="可预测目标类别", font=("Microsoft YaHei", 10, "bold")).grid(row=5, column=0, sticky="w")
-        self.target_box = ScrolledText(self.sidebar, height=12, autohide=True)
-        self.target_box.grid(row=6, column=0, sticky="nsew", pady=(6, 0))
-        self.target_box.insert("end", "\n".join([f"- {x}" for x in TARGET_CATEGORIES]))
-        self.target_box.configure(state="disabled")
+        self.content_panel = ttk.Frame(self, padding=12)
+        self.content_panel.grid(row=0, column=1, sticky="nsew")
+        self.content_panel.rowconfigure(0, weight=1)
+        self.content_panel.columnconfigure(0, weight=1)
 
-        self.main = ttk.Frame(self, padding=12)
-        self.main.grid(row=0, column=1, sticky="nsew")
-        self.main.rowconfigure(1, weight=1)
-        self.main.columnconfigure(0, weight=1)
+        self._build_nav()
+        self._build_pages()
 
-        intro = (
-            "欢迎使用外贸数据分析与预测助手。系统支持基于历史年份特征数据，对外贸十类目标指标进行预测、解释、分析、绘图与报告生成。"
-            "支持 DeepSeek、硅基流动、Claude 等模型，并可选择单模型或多模型讨论后汇总。"
-        )
-        self.intro = ttk.Label(self.main, text=intro, wraplength=900, justify="left", font=("Microsoft YaHei", 11))
-        self.intro.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+    def _nav_button(self, text: str, page: str, bootstyle: str = SECONDARY):
+        return ttk.Button(self.nav_panel, text=text, bootstyle=bootstyle, command=lambda: self.show_page(page))
 
-        self.chat_area = ScrolledText(self.main, autohide=True)
-        self.chat_area.grid(row=1, column=0, sticky="nsew")
-        self._append_system_message("系统已就绪。请输入你的外贸分析、预测、绘图或报告需求。")
+    def _build_nav(self):
+        ttk.Label(self.nav_panel, text="外贸 Agent", font=("Microsoft YaHei", 18, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
+        self._nav_button("聊天主页", "chat", PRIMARY).grid(row=1, column=0, sticky="ew", pady=4)
+        self._nav_button("模型设置", "models").grid(row=2, column=0, sticky="ew", pady=4)
+        self._nav_button("数据库设置", "database").grid(row=3, column=0, sticky="ew", pady=4)
+        self._nav_button("知识库", "knowledge").grid(row=4, column=0, sticky="ew", pady=4)
+        self._nav_button("结果索引", "results").grid(row=5, column=0, sticky="ew", pady=4)
+        self._nav_button("导出与图像", "export").grid(row=6, column=0, sticky="ew", pady=4)
+        ttk.Separator(self.nav_panel).grid(row=7, column=0, sticky="ew", pady=10)
+        ttk.Button(self.nav_panel, text="保存设置", bootstyle=SUCCESS, command=self.persist_settings).grid(row=8, column=0, sticky="ew", pady=4)
+        ttk.Button(self.nav_panel, text="刷新索引", bootstyle=WARNING, command=self.refresh_all_indexes).grid(row=9, column=0, sticky="ew", pady=4)
+        ttk.Button(self.nav_panel, text="导入数据文件", bootstyle=INFO, command=self.import_data_files).grid(row=10, column=0, sticky="ew", pady=4)
+        ttk.Button(self.nav_panel, text="生成示例图", bootstyle=INFO, command=self.generate_sample_plot).grid(row=11, column=0, sticky="ew", pady=4)
+        ttk.Button(self.nav_panel, text="清空对话", bootstyle=DANGER, command=self.clear_chat).grid(row=12, column=0, sticky="ew", pady=4)
+        ttk.Button(self.nav_panel, text="历史对话", bootstyle=SECONDARY, command=self.open_history).grid(row=13, column=0, sticky="ew", pady=4)
 
-        bottom = ttk.Frame(self.main)
-        bottom.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        bottom.columnconfigure(0, weight=1)
-        self.input_var = ttk.StringVar()
-        self.input_entry = ttk.Entry(bottom, textvariable=self.input_var)
-        self.input_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self.input_entry.bind("<Return>", lambda e: self.send_message())
-        ttk.Button(bottom, text="发送", bootstyle=PRIMARY, command=self.send_message).grid(row=0, column=1)
-        ttk.Button(bottom, text="生成报告", bootstyle=WARNING, command=self.generate_report_placeholder).grid(row=0, column=2, padx=(8, 0))
+    def _build_pages(self):
+        self.pages: dict[str, ttk.Frame] = {}
+        for name in ["chat", "models", "database", "knowledge", "results", "export"]:
+            frame = ttk.Frame(self.content_panel)
+            frame.grid(row=0, column=0, sticky="nsew")
+            self.pages[name] = frame
 
-    def _append_system_message(self, text: str):
-        self.chat_area.insert("end", f"[系统] {text}\n\n")
-        self.chat_area.see("end")
+        self._build_chat_page()
+        self._build_models_page()
+        self._build_database_page()
+        self._build_knowledge_page()
+        self._build_results_page()
+        self._build_export_page()
 
-    def _append_user_message(self, text: str):
-        self.chat_area.insert("end", f"[用户] {text}\n")
-        self.chat_area.see("end")
+    def show_page(self, name: str):
+        self.current_page = name
+        for n, frame in self.pages.items():
+            frame.grid_remove()
+        self.pages[name].grid()
 
-    def _append_ai_message(self, text: str):
-        self.chat_area.insert("end", f"[助手] {text}\n\n")
-        self.chat_area.see("end")
+    def _build_chat_page(self):
+        page = self.pages["chat"]
+        page.rowconfigure(2, weight=1)
+        page.columnconfigure(0, weight=1)
 
-    def open_settings(self):
-        top = ttk.Toplevel(self)
-        top.title("设置")
-        top.geometry("560x420")
-        top.transient(self)
-        top.grab_set()
+        topbar = ttk.Frame(page)
+        topbar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Button(topbar, text="报告", bootstyle=SECONDARY, command=lambda: self._set_query("请把当前分析整理成适合写入Word的报告正文。 ")).pack(side="left", padx=4)
+        ttk.Button(topbar, text="预测", bootstyle=PRIMARY, command=lambda: self._set_query("请根据知识库对最重要的外贸指标做预测，并说明依据。 ")).pack(side="left", padx=4)
+        ttk.Button(topbar, text="预测", bootstyle=PRIMARY, command=lambda: self._set_query("请根据知识库对最重要的外贸指标做预测，并说明依据。 ")).pack(side="left", padx=4)
+        ttk.Button(topbar, text="报告", bootstyle=SECONDARY, command=lambda: self._set_query("请把当前分析整理成适合写入Word的报告正文。 ")).pack(side="left", padx=4)
 
-        provider_var = ttk.StringVar(value=self.config_data.provider)
-        model_var = ttk.StringVar(value=self.config_data.model)
-        api_key_var = ttk.StringVar(value=self.config_data.api_key)
-        temp_var = ttk.DoubleVar(value=self.config_data.temperature)
-        max_tokens_var = ttk.IntVar(value=self.config_data.max_tokens)
-        multi_var = ttk.BooleanVar(value=self.config_data.multi_model)
+        self.collapse_btn = ttk.Button(page, text="展开/收起思考区", bootstyle=SECONDARY, command=self.toggle_thought_panel)
+        self.collapse_btn.grid(row=1, column=0, sticky="ew", pady=(0, 4))
 
-        row = 0
-        ttk.Label(top, text="供应商").grid(row=row, column=0, sticky="w", padx=12, pady=8)
-        ttk.Combobox(top, textvariable=provider_var, values=list(MODEL_PRESETS.keys()), state="readonly").grid(row=row, column=1, sticky="ew", padx=12, pady=8)
-        row += 1
-        ttk.Label(top, text="模型").grid(row=row, column=0, sticky="w", padx=12, pady=8)
-        ttk.Combobox(top, textvariable=model_var, values=MODEL_PRESETS[self.config_data.provider]["models"]).grid(row=row, column=1, sticky="ew", padx=12, pady=8)
-        row += 1
-        ttk.Label(top, text="API Key").grid(row=row, column=0, sticky="w", padx=12, pady=8)
-        ttk.Entry(top, textvariable=api_key_var, show="*").grid(row=row, column=1, sticky="ew", padx=12, pady=8)
-        row += 1
-        ttk.Label(top, text="Temperature").grid(row=row, column=0, sticky="w", padx=12, pady=8)
-        ttk.Spinbox(top, from_=0.0, to=2.0, increment=0.1, textvariable=temp_var).grid(row=row, column=1, sticky="ew", padx=12, pady=8)
-        row += 1
-        ttk.Label(top, text="Max Tokens").grid(row=row, column=0, sticky="w", padx=12, pady=8)
-        ttk.Spinbox(top, from_=128, to=8192, increment=128, textvariable=max_tokens_var).grid(row=row, column=1, sticky="ew", padx=12, pady=8)
-        row += 1
-        ttk.Checkbutton(top, text="启用多模型讨论", variable=multi_var).grid(row=row, column=0, columnspan=2, sticky="w", padx=12, pady=8)
+        self.thought_visible = True
+        self.split = ttk.Panedwindow(page, orient=HORIZONTAL)
+        self.split.grid(row=2, column=0, sticky="nsew")
 
-        top.columnconfigure(1, weight=1)
+        self.thought_frame = ttk.Labelframe(self.split, text="模型思考内容", padding=10)
+        self.reply_frame = ttk.Labelframe(self.split, text="回复内容", padding=10)
+        self.split.add(self.thought_frame, weight=1)
+        self.split.add(self.reply_frame, weight=4)
 
-        def save():
-            self.config_data.provider = provider_var.get()
-            self.config_data.model = model_var.get()
-            self.config_data.api_key = api_key_var.get().strip()
-            self.config_data.temperature = float(temp_var.get())
-            self.config_data.max_tokens = int(max_tokens_var.get())
-            self.config_data.multi_model = bool(multi_var.get())
-            self._append_system_message("设置已更新。")
-            top.destroy()
+        self.thought_text = ttk.Text(self.thought_frame, wrap="word", height=30)
+        self.thought_text.pack(fill="both", expand=True)
+        self.thought_text.insert("end", "思考内容将显示在这里，可折叠查看。\n")
 
-        ttk.Button(top, text="保存", bootstyle=PRIMARY, command=save).grid(row=row + 1, column=0, columnspan=2, pady=18)
+        self.reply_text = ttk.Text(self.reply_frame, wrap="word", height=30)
+        self.reply_text.pack(fill="both", expand=True)
+        self.reply_text.insert("end", "回复内容将显示在这里。\n")
+
+        input_bar = ttk.Frame(page)
+        input_bar.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        input_bar.columnconfigure(0, weight=1)
+        self.user_input = ttk.Entry(input_bar)
+        self.user_input.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.user_input.bind("<Return>", lambda e: self.send_message())
+        ttk.Button(input_bar, text="发送", bootstyle=PRIMARY, command=self.send_message).grid(row=0, column=1)
+
+        self.export_download_btn = ttk.Button(page, text="Word下载", bootstyle="warning-outline", command=self.download_latest_word)
+        self.export_download_btn.place(relx=0.96, rely=0.93, anchor="se")
+        self.export_download_btn.lift()
+        self.export_download_btn.state(["disabled"])
+
+        self.image_download_btn = ttk.Button(page, text="图像下载", bootstyle="info-outline", command=self.download_latest_image)
+        self.image_download_btn.place(relx=0.96, rely=0.86, anchor="se")
+        self.image_download_btn.lift()
+        self.image_download_btn.state(["disabled"])
+
+    def toggle_thought_panel(self):
+        if self.thought_visible:
+            self.split.forget(self.thought_frame)
+            self.thought_visible = False
+        else:
+            self.split.insert(0, self.thought_frame, weight=1)
+            self.thought_visible = True
+
+    def _build_models_page(self):
+        page = self.pages["models"]
+        page.columnconfigure(0, weight=1)
+        ttk.Label(page, text="模型设置", font=("Microsoft YaHei", 16, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
+        box = ttk.Labelframe(page, text="模型配置", padding=14)
+        box.grid(row=1, column=0, sticky="ew")
+        box.columnconfigure(1, weight=1)
+        self._build_settings_widgets(box)
+
+    def _build_database_page(self):
+        page = self.pages["database"]
+        page.columnconfigure(0, weight=1)
+        ttk.Label(page, text="数据库与数据文件设置", font=("Microsoft YaHei", 16, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
+        box = ttk.Labelframe(page, text="数据路径", padding=14)
+        box.grid(row=1, column=0, sticky="ew")
+        ttk.Label(box, text=f"数据目录：{DATA_DIR}").pack(anchor="w", pady=4)
+        ttk.Button(box, text="导入数据文件", bootstyle=INFO, command=self.import_data_files).pack(anchor="w", pady=4)
+        ttk.Button(box, text="刷新数据摘要", bootstyle=WARNING, command=self.refresh_all_indexes).pack(anchor="w", pady=4)
+
+    def _build_knowledge_page(self):
+        page = self.pages["knowledge"]
+        page.rowconfigure(1, weight=1)
+        page.columnconfigure(0, weight=1)
+        ttk.Label(page, text="知识库", font=("Microsoft YaHei", 16, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
+        self.knowledge_text = ttk.Text(page, wrap="word")
+        self.knowledge_text.grid(row=1, column=0, sticky="nsew")
+
+    def _build_results_page(self):
+        page = self.pages["results"]
+        page.rowconfigure(1, weight=1)
+        page.columnconfigure(0, weight=1)
+        ttk.Label(page, text="结果索引", font=("Microsoft YaHei", 16, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
+        self.results_text = ttk.Text(page, wrap="word")
+        self.results_text.grid(row=1, column=0, sticky="nsew")
+
+    def _build_export_page(self):
+        page = self.pages["export"]
+        page.columnconfigure(0, weight=1)
+        ttk.Label(page, text="导出与图像", font=("Microsoft YaHei", 16, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 12))
+        box = ttk.Labelframe(page, text="导出操作", padding=14)
+        box.grid(row=1, column=0, sticky="ew")
+        ttk.Button(box, text="生成 DOCX 报告", bootstyle=SUCCESS, command=self.export_docx_dialog).pack(anchor="w", pady=4)
+        ttk.Button(box, text="生成示例图", bootstyle=INFO, command=self.generate_sample_plot).pack(anchor="w", pady=4)
+        ttk.Button(box, text="查看当前图像列表", bootstyle=SECONDARY, command=self.show_images_list).pack(anchor="w", pady=4)
+        ttk.Button(box, text="收集总知识库", bootstyle=WARNING, command=self.collect_total_knowledge).pack(anchor="w", pady=4)
+        ttk.Button(box, text="按类别生成知识库", bootstyle=PRIMARY, command=self.collect_category_prompt).pack(anchor="w", pady=4)
+        ttk.Button(box, text="下载最近生成的 Word", bootstyle=INFO, command=self.download_latest_word).pack(anchor="w", pady=4)
+
+    def _build_settings_widgets(self, parent):
+        self.provider_var = ttk.StringVar(value=self.settings.provider)
+        self.api_key_var = ttk.StringVar(value=self.settings.api_key)
+        self.api_base_var = ttk.StringVar(value=self.settings.api_base)
+        self.model_var = ttk.StringVar(value=self.settings.model_name)
+        self.temp_var = ttk.DoubleVar(value=self.settings.temperature)
+        self.max_tokens_var = ttk.IntVar(value=self.settings.max_tokens)
+        self.multi_var = ttk.BooleanVar(value=self.settings.multi_model_enabled)
+        self.multi_models_var = ttk.StringVar(value=",".join(self.settings.multi_model_list))
+        self.provider_choice = ttk.StringVar(value=self.settings.provider)
+
+        ttk.Label(parent, text="供应商选择").grid(row=0, column=0, sticky="w", pady=4)
+        provider_box = ttk.Combobox(parent, textvariable=self.provider_choice, values=list(DEFAULT_PROVIDER_CONFIGS.keys()), state="readonly")
+        provider_box.grid(row=0, column=1, sticky="ew", pady=4)
+        provider_box.bind("<<ComboboxSelected>>", self.on_provider_change)
+
+        fields = [
+            ("API Key", self.api_key_var),
+            ("API Base", self.api_base_var),
+            ("模型名", self.model_var),
+            ("多模型列表", self.multi_models_var),
+        ]
+        for i, (label, var) in enumerate(fields, start=1):
+            ttk.Label(parent, text=label).grid(row=i, column=0, sticky="w", pady=4)
+            ttk.Entry(parent, textvariable=var).grid(row=i, column=1, sticky="ew", pady=4)
+        ttk.Label(parent, text="Temperature").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Scale(parent, from_=0.0, to=1.5, variable=self.temp_var).grid(row=5, column=1, sticky="ew", pady=4)
+        ttk.Label(parent, text="Max Tokens").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Spinbox(parent, from_=256, to=8192, textvariable=self.max_tokens_var).grid(row=6, column=1, sticky="ew", pady=4)
+        ttk.Checkbutton(parent, text="多模型协作模式", variable=self.multi_var).grid(row=7, column=0, columnspan=2, sticky="w", pady=6)
+        ttk.Button(parent, text="测试连接", bootstyle=INFO, command=self.test_connection).grid(row=8, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(parent, text="恢复默认", bootstyle=SECONDARY, command=self.restore_provider_default).grid(row=8, column=1, sticky="ew", pady=(8, 0))
+        ttk.Button(parent, text="保存设置", bootstyle=SUCCESS, command=self.persist_settings).grid(row=9, column=0, sticky="ew", pady=(8, 0))
+
+    def on_provider_change(self, _event=None):
+        provider = self.provider_choice.get().strip().lower()
+        cfg = DEFAULT_PROVIDER_CONFIGS.get(provider)
+        if not cfg:
+            return
+        self.provider_var.set(provider)
+        self.api_key_var.set(cfg.get("api_key", ""))
+        self.api_base_var.set(cfg.get("api_base", ""))
+        self.model_var.set(cfg.get("model_name", ""))
+
+    def restore_provider_default(self):
+        self.on_provider_change()
+        messagebox.showinfo("完成", "已恢复当前供应商默认配置。")
+
+    def _refresh_data_preview(self):
+        from .data_context import discover_data_files, summarize_data_file
+        files = discover_data_files()
+        if hasattr(self, "data_text"):
+            self.data_text.delete("1.0", "end")
+            if not files:
+                self.data_text.insert("end", f"未找到 app/data 下的数据文件。\n建议把 p1-p3 的 CSV/MD/XLSX 备份到该目录。")
+                return
+            for p in files[:20]:
+                self.data_text.insert("end", summarize_data_file(p) + "\n\n")
+
+    def _refresh_result_index_preview(self):
+        out = build_results_index_md()
+        text = out.read_text(encoding="utf-8", errors="ignore")
+        if hasattr(self, "results_text"):
+            self.results_text.delete("1.0", "end")
+            self.results_text.insert("end", text[:8000])
+        if hasattr(self, "knowledge_text"):
+            self.knowledge_text.delete("1.0", "end")
+            self.knowledge_text.insert("end", collect_default_knowledge().read_text(encoding="utf-8", errors="ignore")[:6000])
+
+    def _refresh_all_sidebars(self):
+        self._refresh_data_preview()
+        self._refresh_result_index_preview()
+
+    def refresh_all_indexes(self):
+        self._refresh_all_sidebars()
+        messagebox.showinfo("完成", "已刷新数据与结果索引。")
+
+    def collect_total_knowledge(self):
+        out = collect_default_knowledge()
+        messagebox.showinfo("完成", f"默认总知识库已生成：{out}")
+        self._refresh_all_sidebars()
+
+    def collect_category_prompt(self):
+        categories = ["原始数据", "过程数据", "理论知识", "论文知识", "结果索引"]
+        from . import knowledge_indexer
+        for category in categories:
+            knowledge_indexer.collect_category_knowledge(category)
+        messagebox.showinfo("完成", "各类别知识库已生成。")
+        self._refresh_all_sidebars()
+
+    def persist_settings(self):
+        self._sync_settings()
+        self.settings.save()
+        messagebox.showinfo("完成", "设置已保存。")
+
+    def test_connection(self):
+        self._sync_settings()
+        self.agent.settings = self.settings
+        provider = self.provider_var.get().strip()
+        cfg = self.settings.get_provider_config(provider)
+        if not cfg.api_key:
+            messagebox.showwarning("未配置", f"{provider} 的 API Key 为空。")
+            return
+        try:
+            self.agent._invoke_one(provider, "请只回复：连接成功")
+            messagebox.showinfo("成功", f"{provider} 连接成功。")
+        except Exception as e:
+            messagebox.showerror("失败", str(e))
+
+    def import_data_files(self):
+        paths = filedialog.askopenfilenames(title="选择数据文件", filetypes=[("Data files", "*.csv *.xlsx *.xls *.md *.txt *.json")])
+        if not paths:
+            return
+        for p in paths:
+            src = Path(p)
+            dst = DATA_DIR / src.name
+            dst.write_bytes(src.read_bytes())
+        self.refresh_all_indexes()
+        messagebox.showinfo("完成", "文件已复制到 app/data 目录。")
 
     def new_chat(self):
-        self.history.append({"role": "system", "content": "new_chat"})
-        self.chat_area.delete("1.0", "end")
-        self._append_system_message("已开启新对话。")
+        self.clear_chat()
+        self.chat_sessions.append({"id": len(self.chat_sessions) + 1, "messages": []})
 
-    def show_history(self):
-        messagebox.showinfo("历史对话", f"当前会话消息数：{len(self.history)}")
+    def clear_chat(self):
+        if hasattr(self, "thought_text"):
+            self.thought_text.delete("1.0", "end")
+            self.thought_text.insert("end", "思考内容将显示在这里，可折叠查看。\n")
+        if hasattr(self, "reply_text"):
+            self.reply_text.delete("1.0", "end")
+            self.reply_text.insert("end", "回复内容将显示在这里。\n")
 
-    def generate_prompt(self, user_text: str, task_type: str = "qa", data_context: str = "") -> list[dict[str, str]]:
-        system = SYSTEM_PROMPT + "\n" + DEVELOPER_PROMPT + "\n" + TASK_PROMPTS.get(task_type, TASK_PROMPTS["qa"])
-        user_prompt = f"【用户需求】\n{user_text}\n\n【数据上下文】\n{data_context or '未提供'}\n\n【用户设置】\n供应商={self.config_data.provider}\n模型={self.config_data.model}\n温度={self.config_data.temperature}\n最大tokens={self.config_data.max_tokens}\n多模型讨论={self.config_data.multi_model}"
-        return [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user_prompt},
-        ]
+    def open_history(self):
+        history_text = json.dumps(self.chat_sessions[-20:], ensure_ascii=False, indent=2)
+        messagebox.showinfo("历史对话", history_text or "暂无历史对话")
+
+    def _sync_settings(self):
+        self.settings.provider = self.provider_var.get().strip()
+        self.settings.api_key = self.api_key_var.get().strip()
+        self.settings.api_base = self.api_base_var.get().strip()
+        self.settings.model_name = self.model_var.get().strip()
+        self.settings.temperature = float(self.temp_var.get())
+        self.settings.max_tokens = int(self.max_tokens_var.get())
+        self.settings.multi_model_enabled = bool(self.multi_var.get())
+        self.settings.multi_model_list = [s.strip() for s in self.multi_models_var.get().split(",") if s.strip()]
+        self.settings.set_provider_config(self.settings.provider, self.settings.api_key, self.settings.api_base, self.settings.model_name)
 
     def send_message(self):
-        text = self.input_var.get().strip()
-        if not text:
+        user_query = self.user_input.get().strip()
+        if not user_query:
             return
-        self.input_var.set("")
-        self._append_user_message(text)
-        self.history.append({"role": "user", "content": text})
-        threading.Thread(target=self._run_chat, args=(text,), daemon=True).start()
+        self.user_input.delete(0, "end")
+        self.chat_sessions.append({"role": "user", "content": user_query})
+        self._append_user_request(user_query)
+        threading.Thread(target=self._worker, args=(user_query,), daemon=True).start()
 
-    def _run_chat(self, text: str):
+    def _append_user_request(self, text: str):
+        self.reply_text.insert("end", f"用户：{text}\n\n")
+        self.reply_text.see("end")
+
+    def _is_report_command(self, text: str) -> bool:
+        q = text.lower()
+        return any(k in q for k in ["报告", "word", "docx", "导出"])
+
+    def send_workflow_demo(self):
+        self._set_query("请基于论文知识库说明我国对外经济贸易发展的机制、结果和政策启示，并给出适合写入论文的结构化内容。")
+        self.send_message()
+
+    def _set_query(self, text: str):
+        self.user_input.delete(0, "end")
+        self.user_input.insert(0, text)
+        self.user_input.focus_set()
+
+    def _worker(self, user_query: str):
         try:
-            if not self.config_data.api_key:
-                self._append_ai_message("请先在设置中输入 API Key。")
-                return
-
-            client = LLMClient(self.config_data)
-            task_type = self._infer_task(text)
-            if self.config_data.multi_model:
-                models = self._selected_models_for_debate()
-                debater = MultiModelDebater(lambda provider: LLMClient(self._provider_config(provider)))
-                result = debater.debate(text, models)
-                answer = result["final_answer"]
-            else:
-                messages = self.generate_prompt(text, task_type=task_type)
-                answer = client.chat(messages)
-
-            self.history.append({"role": "assistant", "content": answer})
-            self._append_ai_message(answer)
+            self.after(0, self._sync_settings)
+            self.agent.settings = self.settings
+            result = self.agent.run(user_query)
+            thought = (
+                f"[任务类型: {result.task_type}]\n"
+                f"[工作流: {' -> '.join(result.workflow_trace)}]\n"
+                f"[产物建议: {', '.join(result.artifacts)}]\n"
+                f"[知识文件: {', '.join(result.used_knowledge_files)}]\n"
+            )
+            if result.prediction_value:
+                thought += f"[预测值: {result.prediction_value}] [区间: {result.prediction_interval}]\n"
+            if result.debug_log:
+                thought += f"[调试日志: {result.debug_log}]\n"
+            thought += f"\n{result.thought_summary}\n"
+            self.after(0, lambda: self._append_answer(thought, result.final_answer))
         except Exception as e:
-            self._append_ai_message(f"调用失败：{e}")
+            err = str(e)
+            self.after(0, lambda err=err: self._append_answer("", f"调用失败：{err}"))
 
-    def _infer_task(self, text: str) -> str:
-        t = text.lower()
-        if any(k in text for k in ["预测", "预测值", "forecast"]):
-            return "prediction"
-        if any(k in text for k in ["画", "绘图", "图", "可视化", "plot"]):
-            return "plot"
-        if any(k in text for k in ["报告", "docx", ".docx"]):
-            return "report"
-        if any(k in text for k in ["原因", "解释", "机制", "为什么", "分析"]):
-            return "analysis"
-        return "qa"
+    def _flash_ready(self, btn):
+        btn.configure(bootstyle="success")
+        self.after(250, lambda: btn.configure(bootstyle="warning-outline"))
+        self.after(500, lambda: btn.configure(bootstyle="success"))
 
-    def _provider_config(self, provider: str) -> AppConfig:
-        model = MODEL_PRESETS[provider]["models"][0]
-        return AppConfig(
-            provider=provider,
-            api_key=self.config_data.api_key,
-            model=model,
-            temperature=self.config_data.temperature,
-            max_tokens=self.config_data.max_tokens,
-            multi_model=self.config_data.multi_model,
-        )
+    def _append_answer(self, thought: str, answer: str):
+        if thought:
+            self.thought_text.insert("end", thought + "\n")
+            self.thought_text.see("end")
+        self.reply_text.insert("end", f"AI：{answer}\n\n")
+        self.reply_text.see("end")
+        self.chat_sessions.append({"role": "assistant", "content": answer, "thought": thought})
 
-    def _selected_models_for_debate(self) -> list[tuple[str, str]]:
-        picks: list[tuple[str, str]] = []
-        for provider, preset in MODEL_PRESETS.items():
-            picks.append((provider, preset["models"][0]))
-        return picks[:3]
+    def _build_report_with_images(self):
+        body = self.reply_text.get("1.0", "end")
+        body = append_images_section(body, self.current_images)
+        out = EXPORT_DIR / "conversation_report.docx"
+        sections = [
+            ("回复内容", body),
+            ("设置", f"provider={self.provider_var.get()}, model={self.model_var.get()}, temperature={self.temp_var.get():.2f}, max_tokens={self.max_tokens_var.get()}, multi_model={self.multi_var.get()}"),
+        ]
+        create_structured_report("外贸数据分析与预测对话报告", sections, out, self.current_images)
+        self.latest_report_path = out
+        return out
 
-    def generate_report_placeholder(self):
-        messagebox.showinfo("报告", "后续可在此对接 docx 生成与下载流程。")
+    def export_docx_dialog(self):
+        try:
+            out = self._build_report_with_images()
+            self.export_download_btn.state(["!disabled"])
+            self.export_download_btn.configure(text="Word下载已就绪")
+            self._flash_ready(self.export_download_btn)
+            messagebox.showinfo("完成", f"已导出：{out}")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+
+    def download_latest_word(self):
+        if self.latest_report_path is None or not self.latest_report_path.exists():
+            messagebox.showwarning("未生成", "尚未生成可下载的 Word 文档。请先执行一次报告导出或绘图任务。")
+            return
+        dest = filedialog.asksaveasfilename(defaultextension=".docx", filetypes=[("Word document", "*.docx")], initialfile=self.latest_report_path.name)
+        if not dest:
+            return
+        Path(dest).write_bytes(self.latest_report_path.read_bytes())
+        messagebox.showinfo("完成", f"已保存到：{dest}")
+
+    def download_latest_image(self):
+        messagebox.showwarning("已移除", "图像绘制功能已关闭。")
+
+    def generate_sample_plot(self):
+        messagebox.showwarning("已移除", "示例图功能已关闭。")
+
+    def show_images_list(self):
+        messagebox.showwarning("已移除", "当前不再管理图像列表。")
 
 
 def main():

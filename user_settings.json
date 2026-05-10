@@ -1,0 +1,33 @@
+{
+  "provider": "siliconflow",
+  "model_name": "Qwen/Qwen2.5-7B-Instruct",
+  "api_key": "sk-fxejhxybubifpxthtfoknabvodjoducpehzkdnhtnrqtpzqp",
+  "api_base": "https://api.siliconflow.cn/v1",
+  "temperature": 0.3,
+  "max_tokens": 4096,
+  "timeout": 120,
+  "multi_model_enabled": true,
+  "multi_model_list": [
+    "claude",
+    "deepseek",
+    "siliconflow"
+  ],
+  "provider_configs": {
+    "claude": {
+      "api_key": "sk-hB4n9hgIdpkQd5slz3IeSYEHm9y9dsP8OFDY24Fy0XTqzCWw",
+      "api_base": "https://code.anyxml.com",
+      "model_name": "claude-sonnet-4-6"
+    },
+    "deepseek": {
+      "api_key": "sk-60c83dc1c51e48fa9432cfb376bd4d50",
+      "api_base": "https://api.deepseek.com",
+      "model_name": "deepseek-chat"
+    },
+    "siliconflow": {
+      "api_key": "sk-fxejhxybubifpxthtfoknabvodjoducpehzkdnhtnrqtpzqp",
+      "api_base": "https://api.siliconflow.cn/v1",
+      "model_name": "Qwen/Qwen2.5-7B-Instruct"
+    }
+  },
+  "data_files": []
+}
